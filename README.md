@@ -1,7 +1,7 @@
 # Photo-to-Three.js miner
 
-This miner drafts and rewrites on the newest supported model, full rewrites first and gated patches after, checking each
-round's renders against the photo, and returns one module, tilted to the photo's viewpoint, within the round's cost limit.
+This miner runs its whole draft-and-rewrite loop on the newest supported model, adds pose guidance only when the photo
+was taken at a slant, keeps changes that bring the renders closer and returns one module tilted to the photo's viewpoint.
 When the photo shows a low object from above, the chosen module is pitched toward the camera before it is handed back
 (renders only, no model calls; `miner404/tilt.py`).
 
