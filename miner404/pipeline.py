@@ -29,8 +29,8 @@ from witness_client import ExchangePending, RenderOptions, RenderRejected, Rende
 from . import patch, photo, prompts, texcost, tilt
 from .codefix import fix_module
 from .powfix import fix_unary_pow
-from .budget import (CREDIT_LIMIT, HARD_ROOM, LOW_BUDGET, PRICING, RESERVE_OUTPUT, SAFETY, Budget, exact_case,
-                     worst_case)
+from .budget import (CALL_LIMIT, CREDIT_LIMIT, HARD_ROOM, LOW_BUDGET, PRICING, RESERVE_OUTPUT, SAFETY, Budget, call_credits,
+                     exact_case, worst_case)
 from .fallback import fallback_module
 from .images import data_url, object_closeup, png_data_url, to_jpeg, view_sheet, zoomed_views
 from .stretch import stretches_by_edits, stretches_whole_object
@@ -91,6 +91,25 @@ MID_STEPS = (7, 6, 5, 4)  # rounds 8-5: to xhigh, then to high, then dropped, ea
 EARLY_STEPS = (3, 2, 1)  # rounds 4-2: to xhigh, then to high, after every move above
 ASTRA_STEPS = (6, 4, 1)  # rounds 7, 5, 2: from gpt-6-astra to xhigh once rounds 17-9 are at high, before any drop
 LOW_ROUND_COST = {("gpt-6.2-sol", "max"): (14600, 9125)}  # reasoning and other input tokens of a max round
+
+# PATCH12 (paid chain test p12b on the B-PBSO chains, Designer 12-08; scratchpad patch12): below the full limit, at round 12
+# (step index 11, the plan's first patch round), once the line's own planned call for that round is admitted, ONE
+# gpt-6.2-astra high SEARCH/REPLACE patch of the same parent goes out in its place: the same request (instructions, images,
+# module, focus, gate notes, nudge) with the model swapped, effort P12_EFFORT and output cap P12_MAX_OUTPUT, when the
+# exact-cost admission holds (p12_swap); else the round runs as planned. Its module gets TOKFIX-R (codefix.fix_module, as
+# every module) before its first render; it is gated as usual, the gate asks capped at P12_ASK_MAX_OUTPUT; then no round
+# runs after it (no round 13+, no tail); the end steps run as before. A capped or invalid astra reply (no module to gate)
+# stops nothing: the line's plan goes on from round 13 (advance), as the p12b rule scored it. Only the astra patch and its
+# gate asks are priced by p12_cost; every other call as before. The planner never sees it, so every request before it is
+# the line's own, byte for byte.
+ASTRA62 = "gpt-6.2-astra"
+P12_EFFORT = "high"
+P12_STEP = 11  # round 12 (step index)
+P12_MAX_OUTPUT = 6000  # 1.34x the largest of 94 measured astra patch replies (4,473); r12 patch replies p50 2,388, p90 3,469
+P12_ASK_MAX_OUTPUT = 1500  # output cap of each gate ask that judges the astra module (GF-P1's gate ask cap)
+P12_ROOM = 5000  # credits the exact-cost admission keeps below the limit (instead of SAFETY and HARD_ROOM)
+P12_CHARS_PER_TOKEN = 2.5  # p12_cost's input estimate int(chars / 2.5) + 1,500 per image: the live F-line budget.py's below
+P12_TOKENS_PER_IMAGE = 1500  # the full limit (GF-P1 5ad8921d); 1.131-1.459 x the real input of the 36 p12b r12 astra requests
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
                             lighting="neutral")
@@ -751,6 +770,8 @@ class Pipeline:
         self.end_reserve = 0.0
         self.gate_notes = ""
         self.cut = False  # below the full limit: True once a round is not sent at its planned model and effort (no tail)
+        self.p12_done = False  # PATCH12: True once the astra patch of round 12 goes out (no round runs after it), False
+        # again when its reply writes no module to gate (capped or invalid: the plan goes on)
         self.plan = StagePlan(drafts=(), steps=())
         self.salt = 0
         self.capped: set[int] = set()  # request ids whose reply stopped at its output cap (incomplete, reason max_output_tokens)
@@ -977,14 +998,24 @@ class Pipeline:
             return False
         if LOW_BUDGET:  # below the full limit a gate ask is capped lower
             max_output = min(max_output, GATE_LOW_MAX_OUTPUT)
+        p12 = LOW_BUDGET and self.p12_done  # PATCH12: the gate of the astra module (no other gate runs after it)
+        if p12:
+            max_output = min(max_output, P12_ASK_MAX_OUTPUT)
         asks = ((parent.shots[0], child.shots[0], GATE_ANGLES[0], True),
                 (child.shots[1], parent.shots[1], GATE_ANGLES[1], False))[:views]
         calls = [self.ask_call(request_id + offset, first, second, angle, max_output)
                  for offset, (first, second, angle, _) in enumerate(asks)]
+        if p12:  # PATCH12: all asks or none, each held at its full output cap (p12_cost) and admitted on the exact-cost line
+            for call in calls:
+                call.reserve_output, call.p12 = call.max_output_tokens, True
+            if not self.p12_fits([self.p12_cost(call) for call in calls]):
+                self.gate_notes = ""
+                self.cut = True
+                return False
         # below the full limit, all asks or none: they must fit at their full output cap, under SAFETY and under the
         # limit itself (at the full limit each ask is admitted on its own)
-        if LOW_BUDGET and not (self.budget.allows([self.worst(call) for call in calls])
-                               and self.budget.allows_hard([self.worst(call, call.max_output_tokens) for call in calls])):
+        if LOW_BUDGET and not p12 and not (self.budget.allows([self.worst(call) for call in calls])
+                                           and self.budget.allows_hard([self.worst(call, call.max_output_tokens) for call in calls])):
             self.gate_notes = ""
             self.cut = True
             return False
@@ -1043,6 +1074,10 @@ class Pipeline:
         admitted: list[Call | None] = []
         for call, sendable in zip(calls, self.under_limit(calls), strict=True):
             call.estimate = self.worst(call)
+            if getattr(call, "p12", False):  # PATCH12: the astra patch and its gate asks, on the exact-cost line (p12_reserve)
+                call.estimate = self.p12_cost(call)  # held at p12_cost (its full output cap), released by _dispatch's settle
+                admitted.append(call if self.p12_reserve(call.estimate) else None)
+                continue
             reserve = self.budget.reserve_hard if call.hard else self.budget.reserve
             admitted.append(call if sendable and reserve(call.estimate) else None)
         futures = [pool.submit(self._dispatch, call) if call is not None else None for call in admitted]
@@ -1558,6 +1593,9 @@ class Pipeline:
         return kept[:plan.draft_keep]
 
     def advance(self, pool: ThreadPoolExecutor, survivors: list[Candidate], step: Step, index: int) -> list[Candidate]:
+        if self.p12_done:
+            self.cut = True  # PATCH12: no round runs after the astra patch of round 12
+            return survivors
         select_id = SELECT_ID + 10 * (index + 1)
         calls, names, owners = [], [], []
         made: list[tuple[Candidate, str, str]] = []  # each call's parent, focus and extra (for a re-send of a capped max rewrite)
@@ -1576,6 +1614,8 @@ class Pipeline:
                 if LOW_BUDGET:
                     if not (self.fits(call, tuple(held), asks) and self.fits_hard(call, tuple(full))):
                         continue  # a rewrite is sent only with room left for the asks of the gate that judges it
+                    if step.patch and index == P12_STEP and not self.p12_done:  # PATCH12: the line sends round 12 here;
+                        call = self.p12_swap(call, request_id, parent, focus, extra, len(asks), tuple(full))
                     held += [self.worst(call), *asks]
                     full.append(self.worst(call, call.max_output_tokens))
                     call.asks = asks
@@ -1585,8 +1625,12 @@ class Pipeline:
                 names.append(f"r{index}.{position}.{number}")
                 made.append((parent, focus, extra))
                 owners.append(position)
+        if any(one.model == ASTRA62 for one in calls):
+            self.p12_done = True  # PATCH12: the astra patch goes out now; gated below, then the rounds end
         sent = self.budget.calls
         children = self.modules(pool, calls, names, bases if step.patch else None)
+        if self.p12_done and all(child is None for child, one in zip(children, calls, strict=True) if one.model == ASTRA62):
+            self.p12_done = False  # PATCH12: a capped or invalid astra reply (no module to gate): the plan goes on (round 13+)
         if LOW_BUDGET and (self.budget.calls == sent or any((one.model, one.effort) not in self.plan.steps[index].rewrites
                                                              for one in calls)):
             self.cut = True  # dropped, not admitted, lowered by the planner or sent at its fallback
@@ -1616,6 +1660,49 @@ class Pipeline:
                 self.history.append((index, child.notes, kept[owner] is child))
                 self.changes.append((index, code_changes(survivors[owner].raw, child.raw), kept[owner] is child))
         return kept
+
+    def p12_swap(self, call: Call, request_id: int, parent: Candidate, focus: str, extra: str, views: int,
+                 full: tuple[float, ...]) -> Call:
+        """PATCH12, below the full limit, at round 12 once the line's own planned `call` is admitted: the astra patch of
+        `parent` - this round's own request with model gpt-6.2-astra (P12_EFFORT) and output cap P12_MAX_OUTPUT - in its
+        place when the exact-cost admission holds (p12_fits): the credits spent and held, the full-cap costs `full` of the
+        calls this round admitted before it, the astra patch at its full output cap and the `views` asks of its gate at
+        P12_ASK_MAX_OUTPUT (each priced by p12_cost on the request's own text and images) fit within the limit less
+        P12_ROOM, with the calls within the call limit. The patch and its asks are then held at the same p12_cost on that
+        line (run_stage, judge_pick: p12_reserve). Otherwise `call`, unchanged."""
+        astra = self.rewrite_call(request_id, ASTRA62, P12_EFFORT, parent, focus, extra, True)
+        astra.max_output_tokens = P12_MAX_OUTPUT
+        astra.reserve_output, astra.p12 = P12_MAX_OUTPUT, True
+        asks = [self.p12_cost(self.ask_call(0, b"", b"", angle, P12_ASK_MAX_OUTPUT))
+                for angle in GATE_ANGLES[:views]]  # the gate asks judge_pick sends for the astra module
+        return astra if self.p12_fits([*full, self.p12_cost(astra), *asks]) else call
+
+    def p12_cost(self, call: Call) -> float:
+        """PATCH12's one price for the astra patch and its gate asks (p12_swap, run_stage, judge_pick): pricing.json credits
+        (budget.call_credits, long-context rates included) at the call's full output cap for an input of
+        int(text chars / P12_CHARS_PER_TOKEN) + P12_TOKENS_PER_IMAGE per image, the live F-line estimate. Every other call
+        keeps worst() (chars / 3 + 3,000 per image)."""
+        text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
+        images = sum(1 for c in call.content if c["type"] == "input_image")
+        return call_credits(call.model, int(text_chars / P12_CHARS_PER_TOKEN) + images * P12_TOKENS_PER_IMAGE,
+                            call.max_output_tokens)
+
+    def p12_fits(self, estimates: Sequence[float]) -> bool:
+        """PATCH12's exact-cost line: whether calls costing `estimates` (each at its full output cap) fit next to the
+        credits spent and held within the limit less P12_ROOM, and next to the calls made and held within the call limit."""
+        with self.budget._lock:
+            return (self.budget.calls + self.budget._reserved_calls + len(estimates) <= CALL_LIMIT
+                    and self.budget.credits + self.budget._reserved_credits + sum(estimates) <= CREDIT_LIMIT - P12_ROOM)
+
+    def p12_reserve(self, estimate: float) -> bool:
+        """Budget.reserve on PATCH12's exact-cost line (p12_fits) instead of SAFETY or HARD_ROOM."""
+        with self.budget._lock:
+            if (self.budget.calls + self.budget._reserved_calls + 1 > CALL_LIMIT
+                    or self.budget.credits + self.budget._reserved_credits + estimate > CREDIT_LIMIT - P12_ROOM):
+                return False
+            self.budget._reserved_calls += 1
+            self.budget._reserved_credits += estimate
+            return True
 
     @staticmethod
     def best(candidates: list[Candidate], judgements: dict[str, Judgement]) -> Candidate:
